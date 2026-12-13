@@ -133,7 +133,33 @@ def copytree(source: str, destination: str, ignore: Optional[callable] = None) -
             else:
                 shutil.copy2(str(srcname), str(dstname))
         except (IOError, os.error) as why:
-            logger.error("Can't copy %s to %s: %s", srcname, dstname, str(why))
+            # A missing file would silently produce an incomplete package: stop the build.
+            raise RuntimeError(f"Can't copy {srcname} to {dstname}: {why}") from why
+
+
+def verify_package(package: pathlib.Path) -> None:
+    """
+    Checks that the .wotmod holds meta.xml, every file of resources/in and a compiled
+    .pyc for every .py under python/.
+
+    Raises:
+        RuntimeError: If a required entry is missing.
+    """
+    required = {'meta.xml'}
+    res_in = pathlib.Path('resources/in')
+    if res_in.is_dir():
+        for path in res_in.rglob('*'):
+            if path.is_file() and '.gitkeep' not in path.name:
+                required.add('res/' + path.relative_to(res_in).as_posix())
+    py_root = pathlib.Path('python')
+    for path in py_root.rglob('*.py'):
+        required.add('res/scripts/client/' + path.relative_to(py_root).with_suffix('.pyc').as_posix())
+    with zipfile.ZipFile(package) as archive:
+        present = set(archive.namelist())
+    missing = sorted(required - present)
+    if missing:
+        raise RuntimeError(f'Package {package} is incomplete, missing: ' + ', '.join(missing))
+    logger.info('Package verified: %d required entries present', len(required))
 
 
 def zip_folder(source: str, destination: str, mode: str = 'w', compression: int = zipfile.ZIP_STORED) -> None:
@@ -312,6 +338,24 @@ def validate_gen_resources() -> None:
         raise ValueError('Invalid gen_resources:\n' + '\n'.join(errors))
 
 
+def validate_versions(version: str) -> None:
+    """
+    Checks that every __version__ under python/ matches info.version in build.json.
+
+    Raises:
+        ValueError: If a module declares another version.
+    """
+    import re
+    pattern = re.compile(r"^__version__\s*=\s*['\"]([^'\"]+)['\"]", re.MULTILINE)
+    errors = []
+    for file_path in pathlib.Path('python').rglob('*.py'):
+        match = pattern.search(file_path.read_text(encoding='utf-8'))
+        if match and match.group(1) != version:
+            errors.append(f'{file_path}: __version__ {match.group(1)} != build.json {version}')
+    if errors:
+        raise ValueError('Version mismatch:\n' + '\n'.join(errors))
+
+
 def main() -> None:
     """The main entry point for the build script."""
     # --- Argument Parsing ---
@@ -343,6 +387,7 @@ def main() -> None:
         raise ValueError("Game folder or version is not configured.")
 
     validate_gen_resources()
+    validate_versions(config.info.version)
 
     # --- Folder Preparation ---
     temp_dir = pathlib.Path('temp')
@@ -384,6 +429,7 @@ def main() -> None:
 
     # Create the .wotmod package
     zip_folder(str(temp_dir), str(build_dir / package_name))
+    verify_package(build_dir / package_name)
     logger.info("Package created: %s", build_dir / package_name)
 
     # --- Post-Build Actions ---

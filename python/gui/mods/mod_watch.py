@@ -19,7 +19,7 @@ except Exception:
 logger = logging.getLogger('Watch')
 logger.setLevel(logging.DEBUG if os.path.isfile('.debug_mods') else logging.ERROR)
 
-__version__ = '0.3.2'
+__version__ = '0.3.4'
 __author__ = 'Under_Pressure'
 
 _GF_OK = True
@@ -126,6 +126,8 @@ _LOAD_RETRY_DELAY = 0.1
 _LOAD_SETTLE_HOLD = 0.1
 _HANGAR_SPACE_WAIT_RETRIES = 200
 _VIEW_READY_REPORT = 30.0
+_VIEW_STALL_RECOVERY = 60.0
+_VIEW_STALLED_STAGES = ('script', 'dom', 'model-missing')
 _VIEW_RECOVERY_LIMIT = 2
 
 _BATTLE_NAME = 'WatchBattle'
@@ -442,7 +444,9 @@ def _loadJsonFile(path):
         encoding = _CONFIG_ENCODING_UTF8_BOM
     text = raw.decode('utf-8')
     text = text.strip()
-    return (json.loads(text) if text else {}, encoding)
+    if not text:
+        raise ValueError('config file is empty')
+    return (json.loads(text), encoding)
 
 
 def _saveJsonFile(path, data, encoding):
@@ -453,21 +457,45 @@ def _saveJsonFile(path, data, encoding):
     if encoding == _CONFIG_ENCODING_UTF8_BOM:
         raw = _UTF8_BOM + raw
     tempPath = path + '.tmp'
+    backupPath = path + '.bak'
     try:
         with open(tempPath, 'wb') as f:
             f.write(raw)
             f.flush()
             os.fsync(f.fileno())
-        if os.path.exists(path):
-            os.remove(path)
-        os.rename(tempPath, path)
     except Exception:
         try:
             if os.path.exists(tempPath):
                 os.remove(tempPath)
         except Exception:
-            pass
+            logger.debug('[Config] cannot remove %s', tempPath, exc_info=True)
         raise
+    hadOriginal = os.path.exists(path)
+    if hadOriginal:
+        if os.path.exists(backupPath):
+            os.remove(backupPath)
+        os.rename(path, backupPath)
+    try:
+        os.rename(tempPath, path)
+    except Exception:
+        restored = not hadOriginal
+        if hadOriginal:
+            try:
+                os.rename(backupPath, path)
+                restored = True
+            except Exception:
+                logger.error('[Config] cannot restore %s from %s', path, backupPath)
+        if restored:
+            try:
+                os.remove(tempPath)
+            except Exception:
+                logger.debug('[Config] cannot remove %s', tempPath, exc_info=True)
+        raise
+    if hadOriginal:
+        try:
+            os.remove(backupPath)
+        except Exception:
+            logger.debug('[Config] cannot remove %s', backupPath, exc_info=True)
 
 
 _screenResolutionCache = None
@@ -656,6 +684,7 @@ class _Config(object):
         self._configEncoding = _CONFIG_ENCODING_UTF8
         self._configWritable = True
         self._configLost = False
+        self._savePending = False
         try:
             self._loadConfig()
         except Exception:
@@ -670,10 +699,10 @@ class _Config(object):
         self.onConfigChanged.clear()
 
     def setBattleOffset(self, offset, anchor=None):
-        self._setAnchoredOffset('battle', offset, anchor)
+        return self._setAnchoredOffset('battle', offset, anchor)
 
     def setGarageOffset(self, offset, anchor=None):
-        self._setAnchoredOffset('garage', offset, anchor)
+        return self._setAnchoredOffset('garage', offset, anchor)
 
     def _setAnchoredOffset(self, mode, offset, anchor):
         if mode == 'battle':
@@ -686,11 +715,11 @@ class _Config(object):
         newOffset = _toOffsetList(offset, defaultOffset)
         newAnchor = list(currentAnchor) if anchor is None else _toAnchorList(anchor, currentAnchor)
         if newOffset == getattr(self, offsetAttr) and newAnchor == currentAnchor and not getattr(self, legacyAttr):
-            return
+            return self._saveConfig() if self._savePending else True
         setattr(self, offsetAttr, newOffset)
         setattr(self, anchorAttr, newAnchor)
         setattr(self, legacyAttr, False)
-        self._saveConfig()
+        return self._saveConfig()
 
     def _readMode(self, data, prefix, globalScheme, defaultOffset, defaultAnchor):
         offsetKey = prefix + '-anchor-offset'
@@ -740,13 +769,17 @@ class _Config(object):
     def _loadConfig(self):
         data = {}
         existed = os.path.isfile(_CONFIG_PATH)
-        tempPath = _CONFIG_PATH + '.tmp'
-        if not existed and os.path.isfile(tempPath):
-            try:
-                os.rename(tempPath, _CONFIG_PATH)
-                existed = True
-            except Exception as e:
-                logger.error('[Config] Cannot restore %s from %s: %s', _CONFIG_PATH, tempPath, e)
+        if not existed:
+            for sparePath in (_CONFIG_PATH + '.tmp', _CONFIG_PATH + '.bak'):
+                if not os.path.isfile(sparePath):
+                    continue
+                try:
+                    os.rename(sparePath, _CONFIG_PATH)
+                    existed = True
+                    logger.warning('[Config] %s restored from %s', _CONFIG_PATH, sparePath)
+                    break
+                except Exception as e:
+                    logger.error('[Config] Cannot restore %s from %s: %s', _CONFIG_PATH, sparePath, e)
         if existed:
             try:
                 data, self._configEncoding = _loadJsonFile(_CONFIG_PATH)
@@ -782,7 +815,7 @@ class _Config(object):
 
     def _saveConfig(self):
         if not self._configWritable:
-            return
+            return False
         try:
             if not os.path.exists(WATCH_CONFIG_DIR):
                 os.makedirs(WATCH_CONFIG_DIR)
@@ -801,6 +834,10 @@ class _Config(object):
             _saveJsonFile(_CONFIG_PATH, data, self._configEncoding)
         except Exception as e:
             logger.error('[Config] Save failed: %s', e)
+            self._savePending = True
+            return False
+        self._savePending = False
+        return True
 
     def _registerMod(self):
         try:
@@ -838,7 +875,6 @@ class _Config(object):
             }
             settings = g_modsSettingsApi.setModTemplate(MOD_LINKAGE, template, self._onSettingsChanged)
             if self._configLost and isinstance(settings, dict):
-                # The file was unreadable, so MSA holds the last known settings: keep them.
                 self._applyMsa(settings)
             current = dict((name, param.msaValue) for name, param in g_configParams.items().items())
             if settings != current:
@@ -1076,7 +1112,7 @@ if _GF_OK:
                 with self._model.transaction() as model:
                     model.setPayload(payload)
             except Exception:
-                pass
+                logger.debug('[Watch:%s] payload publish failed', self._name, exc_info=True)
 
         def _publishShift(self, shift):
             newShift = [int(shift[0]), int(shift[1])]
@@ -1091,7 +1127,7 @@ if _GF_OK:
                 with self._model.transaction() as model:
                     model.setShift('%d,%d' % (newShift[0], newShift[1]))
             except Exception:
-                pass
+                logger.debug('[Watch:%s] shift publish failed', self._name, exc_info=True)
 
         def logWindowState(self, tag):
             if not logger.isEnabledFor(logging.DEBUG):
@@ -1108,7 +1144,7 @@ if _GF_OK:
                              self._viewPad, self._position, self._offset, self._stableScale,
                              self._lastMove, self._shift)
             except Exception:
-                pass
+                logger.debug('[Watch:%s] winstate[%s] unavailable', self._name, tag, exc_info=True)
 
         def _onReady(self, *args):
             self._nativeReady = True
@@ -1129,7 +1165,7 @@ if _GF_OK:
                     self._lastStage = unicode(value)
                     logger.info('[Watch:%s] stage=%s', self._name, self._lastStage)
                 except Exception:
-                    pass
+                    logger.debug('[Watch:%s] bad stage value %r', self._name, value, exc_info=True)
                 if self._lastStage == 'init-failed':
                     self._recoverWindow('JS init failed')
                 return
@@ -1202,6 +1238,25 @@ if _GF_OK:
             self._readyLate = True
             logger.warning('[Watch:%s] not ready after %.0fs, still waiting: %s',
                            self._name, _VIEW_READY_REPORT, self._readinessState())
+            if self._lastStage in _VIEW_STALLED_STAGES:
+                stage = self._lastStage
+                self._reportCallbackID = BigWorld.callback(
+                    _VIEW_STALL_RECOVERY, lambda: self._onStallCheck(token, stage))
+
+        def _onStallCheck(self, token, stage):
+            if token != self._token:
+                return
+            self._reportCallbackID = None
+            if self._nativeReady and self._sizeConfirmed:
+                return
+            if self._lastStage != stage:
+                if self._lastStage in _VIEW_STALLED_STAGES:
+                    newStage = self._lastStage
+                    self._reportCallbackID = BigWorld.callback(
+                        _VIEW_STALL_RECOVERY, lambda: self._onStallCheck(token, newStage))
+                return
+            self._recoverWindow('stalled for %.0fs: %s' % (
+                _VIEW_READY_REPORT + _VIEW_STALL_RECOVERY, self._readinessState()))
 
         def _recoverWindow(self, reason):
             self._dropWindow()
@@ -1444,10 +1499,13 @@ if _GF_OK:
             self._clampPosition()
             self._syncOffsetFromPosition()
             try:
-                self._setState([self._offset[0], self._offset[1]], list(self._anchor))
+                saved = self._setState([self._offset[0], self._offset[1]], list(self._anchor))
             except Exception:
                 logger.exception('[Watch] offset migration failed for %s', self._name)
                 self._legacyOffset = True
+                return
+            if saved is False:
+                self._positionDirty = True
                 return
             self._lastSaved = self._savedKey()
             self._positionDirty = False
@@ -1694,9 +1752,12 @@ if _GF_OK:
                 self._positionDirty = False
                 return
             try:
-                self._setState([self._offset[0], self._offset[1]], list(self._anchor))
+                saved = self._setState([self._offset[0], self._offset[1]], list(self._anchor))
             except Exception:
                 logger.exception('[Watch] failed to store the position for %s', self._name)
+                return
+            if saved is False:
+                logger.error('[Watch:%s] position not written to disk, will retry', self._name)
                 return
             self._lastSaved = current
             self._positionDirty = False
@@ -2009,46 +2070,82 @@ class _GarageClock(object):
 
 _ORIGINAL_BATTLE_POPULATE = None
 _ORIGINAL_BATTLE_DISPOSE = None
+_ORIGINAL_POPULATE_OWN = False
+_ORIGINAL_DISPOSE_OWN = False
 _HOOKS_INSTALLED = False
+_HOOKS_ACTIVE = False
 
 
 def _battlePagePopulate(self, *args, **kwargs):
     result = _ORIGINAL_BATTLE_POPULATE(self, *args, **kwargs)
-    try:
-        _g_WatchMod.onBattlePageReady()
-    except Exception:
-        logger.exception('[Watch] battle page ready hook failed')
+    if _HOOKS_ACTIVE:
+        try:
+            _g_WatchMod.onBattlePageReady()
+        except Exception:
+            logger.exception('[Watch] battle page ready hook failed')
     return result
 
 
 def _battlePageDispose(self, *args, **kwargs):
-    try:
-        _g_WatchMod.onBattlePageDisposed()
-    except Exception:
-        logger.exception('[Watch] battle page dispose hook failed')
+    if _HOOKS_ACTIVE:
+        try:
+            _g_WatchMod.onBattlePageDisposed()
+        except Exception:
+            logger.exception('[Watch] battle page dispose hook failed')
     return _ORIGINAL_BATTLE_DISPOSE(self, *args, **kwargs)
 
 
+def _classOwn(cls, name):
+    return cls.__dict__.get(name)
+
+
 def _installHooks():
-    global _HOOKS_INSTALLED, _ORIGINAL_BATTLE_POPULATE, _ORIGINAL_BATTLE_DISPOSE
-    if _HOOKS_INSTALLED or SharedPage is None:
+    global _HOOKS_INSTALLED, _HOOKS_ACTIVE, _ORIGINAL_BATTLE_POPULATE, _ORIGINAL_BATTLE_DISPOSE
+    global _ORIGINAL_POPULATE_OWN, _ORIGINAL_DISPOSE_OWN
+    if SharedPage is None:
         return
-    _ORIGINAL_BATTLE_POPULATE = SharedPage._populate
-    _ORIGINAL_BATTLE_DISPOSE = SharedPage._dispose
+    if _HOOKS_INSTALLED:
+        _HOOKS_ACTIVE = True
+        return
+    ownPopulate = _classOwn(SharedPage, '_populate')
+    ownDispose = _classOwn(SharedPage, '_dispose')
+    _ORIGINAL_POPULATE_OWN = ownPopulate is not None
+    _ORIGINAL_DISPOSE_OWN = ownDispose is not None
+    _ORIGINAL_BATTLE_POPULATE = ownPopulate if ownPopulate is not None else SharedPage._populate
+    _ORIGINAL_BATTLE_DISPOSE = ownDispose if ownDispose is not None else SharedPage._dispose
     SharedPage._populate = _battlePagePopulate
     SharedPage._dispose = _battlePageDispose
     _HOOKS_INSTALLED = True
+    _HOOKS_ACTIVE = True
+
+
+def _restoreHook(name, wrapper, original, own):
+    if _classOwn(SharedPage, name) is not wrapper:
+        return False
+    if own:
+        setattr(SharedPage, name, original)
+    else:
+        delattr(SharedPage, name)
+    return True
 
 
 def _restoreHooks():
-    global _HOOKS_INSTALLED
+    global _HOOKS_INSTALLED, _HOOKS_ACTIVE
     if not _HOOKS_INSTALLED or SharedPage is None:
         return
-    if SharedPage._populate is _battlePagePopulate:
-        SharedPage._populate = _ORIGINAL_BATTLE_POPULATE
-    if SharedPage._dispose is _battlePageDispose:
-        SharedPage._dispose = _ORIGINAL_BATTLE_DISPOSE
-    _HOOKS_INSTALLED = False
+    _HOOKS_ACTIVE = False
+    populateRestored = _restoreHook('_populate', _battlePagePopulate,
+                                    _ORIGINAL_BATTLE_POPULATE, _ORIGINAL_POPULATE_OWN)
+    disposeRestored = _restoreHook('_dispose', _battlePageDispose,
+                                   _ORIGINAL_BATTLE_DISPOSE, _ORIGINAL_DISPOSE_OWN)
+    if populateRestored and disposeRestored:
+        _HOOKS_INSTALLED = False
+        return
+    if populateRestored:
+        SharedPage._populate = _battlePagePopulate
+    if disposeRestored:
+        SharedPage._dispose = _battlePageDispose
+    logger.warning('[Watch] SharedPage hooks are wrapped by another mod, left as pass-through')
 
 
 class _WatchMod(object):
@@ -2056,34 +2153,58 @@ class _WatchMod(object):
         self._battleClock = _BattleClock()
         self._garageClock = _GarageClock()
         self._eventsBound = False
+        self._boundEvents = []
+
+    def _playerEventHandlers(self):
+        return (
+            ('onAccountShowGUI', self._onAccountShowGUI),
+            ('onAvatarBecomePlayer', self._onAvatarBecomePlayer),
+            ('onAvatarBecomeNonPlayer', self._onAvatarBecomeNonPlayer),
+            ('onAccountBecomeNonPlayer', self._onAccountBecomeNonPlayer),
+            ('onDisconnected', self._onDisconnected),
+        )
 
     def init(self):
         if self._eventsBound:
             return
         self._eventsBound = True
-        if _GF_OK:
-            _installHooks()
-        _installScreenResolutionWatcher()
-        g_playerEvents.onAccountShowGUI += self._onAccountShowGUI
-        g_playerEvents.onAvatarBecomePlayer += self._onAvatarBecomePlayer
-        g_playerEvents.onAvatarBecomeNonPlayer += self._onAvatarBecomeNonPlayer
-        g_playerEvents.onAccountBecomeNonPlayer += self._onAccountBecomeNonPlayer
-        g_playerEvents.onDisconnected += self._onDisconnected
+        try:
+            if _GF_OK:
+                _installHooks()
+            _installScreenResolutionWatcher()
+            for name, handler in self._playerEventHandlers():
+                event = getattr(g_playerEvents, name)
+                event += handler
+                self._boundEvents.append((event, handler))
+        except Exception:
+            self._unbind()
+            raise
         logger.debug('[Watch] Initialized v%s', __version__)
 
+    def _unbind(self):
+        self._eventsBound = False
+        while self._boundEvents:
+            event, handler = self._boundEvents.pop()
+            try:
+                event -= handler
+            except Exception:
+                logger.exception('[Watch] failed to unbind a player event')
+        try:
+            _restoreHooks()
+        except Exception:
+            logger.exception('[Watch] failed to restore hooks')
+        try:
+            _removeScreenResolutionWatcher()
+        except Exception:
+            logger.exception('[Watch] failed to remove the screen resolution watcher')
+
     def fini(self):
-        if self._eventsBound:
-            self._eventsBound = False
-            g_playerEvents.onAccountShowGUI -= self._onAccountShowGUI
-            g_playerEvents.onAvatarBecomePlayer -= self._onAvatarBecomePlayer
-            g_playerEvents.onAvatarBecomeNonPlayer -= self._onAvatarBecomeNonPlayer
-            g_playerEvents.onAccountBecomeNonPlayer -= self._onAccountBecomeNonPlayer
-            g_playerEvents.onDisconnected -= self._onDisconnected
-        _restoreHooks()
-        _removeScreenResolutionWatcher()
-        self._garageClock.fini()
-        self._battleClock.fini()
-        g_config.fini()
+        self._unbind()
+        for step in (self._garageClock.fini, self._battleClock.fini, g_config.fini):
+            try:
+                step()
+            except Exception:
+                logger.exception('[Watch] finalize step failed')
         logger.debug('[Watch] Finalized')
 
     def onBattlePageReady(self):

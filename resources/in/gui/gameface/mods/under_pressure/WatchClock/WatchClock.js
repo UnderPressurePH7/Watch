@@ -9,6 +9,9 @@
     var CLOCK_GUARD = 20;
     var MODEL_WAIT_ATTEMPTS = 100;
     var RESIZE_RETRY_LIMIT = 20;
+    var BOOTSTRAP_FALLBACK_MS = 5000;
+    var SIZE_ZERO_RETRY_MS = 100;
+    var SIZE_ZERO_RETRY_LIMIT = 50;
 
     var root = document.getElementById('watch-root');
     var content = document.getElementById('watch-content');
@@ -46,6 +49,10 @@
     var modelCallbackId = null;
     var modelPollTimer = null;
     var startupTimer = null;
+    var bootstrapTimer = null;
+    var bootstrapDone = false;
+    var sizeZeroTimer = null;
+    var sizeZeroCount = 0;
     var modelWaitAttempts = 0;
     var modelMissingReported = false;
     var lastStage = null;
@@ -167,8 +174,18 @@
         }
         if (w < 2 || h < 2) {
             reportStage('size-zero');
+            if (sizeZeroTimer === null && sizeZeroCount < SIZE_ZERO_RETRY_LIMIT) {
+                sizeZeroCount += 1;
+                sizeZeroTimer = window.setTimeout(function () {
+                    sizeZeroTimer = null;
+                    if (!disposed && !hidden) {
+                        scheduleMeasure();
+                    }
+                }, SIZE_ZERO_RETRY_MS);
+            }
             return;
         }
+        sizeZeroCount = 0;
         w = Math.max(1, Math.ceil(w));
         h = Math.max(1, Math.ceil(h));
         var key = w + 'x' + h + '@' + VIEW_PAD;
@@ -479,6 +496,14 @@
             window.clearTimeout(startupTimer);
             startupTimer = null;
         }
+        if (bootstrapTimer !== null) {
+            window.clearTimeout(bootstrapTimer);
+            bootstrapTimer = null;
+        }
+        if (sizeZeroTimer !== null) {
+            window.clearTimeout(sizeZeroTimer);
+            sizeZeroTimer = null;
+        }
         stopClock();
         cancelMeasure();
         if (resizeRetryTimer !== null) {
@@ -506,6 +531,14 @@
     }
 
     function afterFrames() {
+        if (bootstrapDone || disposed) {
+            return;
+        }
+        bootstrapDone = true;
+        if (bootstrapTimer !== null) {
+            window.clearTimeout(bootstrapTimer);
+            bootstrapTimer = null;
+        }
         requestAnimationFrame(function () {
             requestAnimationFrame(waitForModel);
         });
@@ -543,8 +576,19 @@
         startupTimer = window.setTimeout(waitForModel, 100);
     }
 
+    function onBootstrapTimeout() {
+        bootstrapTimer = null;
+        if (bootstrapDone || disposed) {
+            return;
+        }
+        bootstrapDone = true;
+        reportStage('bootstrap-timeout');
+        waitForModel();
+    }
+
     function startBootstrap() {
         reportStage('script');
+        bootstrapTimer = window.setTimeout(onBootstrapTimeout, BOOTSTRAP_FALLBACK_MS);
         try {
             var domReady;
             if (window.isDomBuilt) {
