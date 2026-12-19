@@ -1,6 +1,6 @@
 # Watch
 
-<img align="left" src="https://shields.io/badge/version-0.3.4-blue">
+<img align="left" src="https://shields.io/badge/version-0.3.5-blue">
 <br>
 
 ### Requirements:

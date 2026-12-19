@@ -19,7 +19,7 @@ except Exception:
 logger = logging.getLogger('Watch')
 logger.setLevel(logging.DEBUG if os.path.isfile('.debug_mods') else logging.ERROR)
 
-__version__ = '0.3.4'
+__version__ = '0.3.5'
 __author__ = 'Under_Pressure'
 
 _GF_OK = True
@@ -124,6 +124,10 @@ _LOAD_SETTLE_FRAMES = 3
 _LOAD_RETRY_LIMIT = 600
 _LOAD_RETRY_DELAY = 0.1
 _LOAD_SETTLE_HOLD = 0.1
+_SCALE_RECHECK_DELAY = 0.15
+_SCALE_RECHECK_LIMIT = 20
+# interface scale moves in 5% steps; integer window sizes add at most ~1.3% noise to a measured scale
+_SCALE_TOLERANCE = 0.02
 _HANGAR_SPACE_WAIT_RETRIES = 200
 _VIEW_READY_REPORT = 30.0
 _VIEW_STALL_RECOVERY = 60.0
@@ -1032,6 +1036,8 @@ if _GF_OK:
             self._shift = [0, 0]
             self._stableScale = None
             self._scaleSample = None
+            self._scaleRecheckCallbackID = None
+            self._scaleRechecks = 0
             self._loggedState = None
             self._dragging = False
             self._dragMoved = False
@@ -1374,6 +1380,9 @@ if _GF_OK:
             self._sizeSyncCallbackID = None
             _cancelCallbackSafe(self._loadCallbackID)
             self._loadCallbackID = None
+            _cancelCallbackSafe(self._scaleRecheckCallbackID)
+            self._scaleRecheckCallbackID = None
+            self._scaleRechecks = 0
             self._token += 1
             window = self._window
             self._window = None
@@ -1416,17 +1425,44 @@ if _GF_OK:
             scaleW = viewW / nativeW
             scaleH = viewH / nativeH
             if abs(scaleW - scaleH) > 0.1 or not 0.4 <= scaleW <= 4.0:
+                self._scheduleScaleRecheck()
                 return fallback
             raw = scaleW if viewW >= viewH else scaleH
             if cached is None:
                 self._stableScale = raw
+                self._scaleRechecks = 0
                 return (raw, raw)
-            if abs(raw - cached) / cached > 0.05:
+            if abs(raw - cached) / cached > _SCALE_TOLERANCE:
                 if not confirmed:
+                    self._scheduleScaleRecheck()
                     return fallback
+                logger.debug('[Watch:%s] scale moved %.4f -> %.4f, native=%dx%d view=%dx%d',
+                             self._name, cached, raw, sample[0], sample[1], sample[2], sample[3])
                 self._stableScale = raw
+                self._scaleRechecks = 0
                 return (raw, raw)
+            self._scaleRechecks = 0
             return (cached, cached)
+
+        def _scheduleScaleRecheck(self):
+            # a sample taken while the game and the page are still applying a new interface scale is
+            # not trusted until the same sizes are read again; without this second read nothing would
+            # move the window again, and it would stay where the old scale put it while the drag
+            # hit-test (_isCursorOver) keeps using the intended position
+            if self._scaleRecheckCallbackID is not None or self._scaleRechecks >= _SCALE_RECHECK_LIMIT:
+                return
+            self._scaleRechecks += 1
+            self._scaleRecheckCallbackID = BigWorld.callback(_SCALE_RECHECK_DELAY, self._scaleRecheck)
+
+        def _scaleRecheck(self):
+            self._scaleRecheckCallbackID = None
+            if not self._isWindowUsable() or not self._nativeReady or not self._sizeConfirmed:
+                return
+            if self._dragging:
+                self._move()
+            else:
+                self._syncPosition()
+            self.logWindowState('scaleRecheck')
 
         def _move(self):
             if not self._isWindowUsable() or not self._nativeReady or not self._sizeConfirmed:
@@ -1564,8 +1600,10 @@ if _GF_OK:
                 pass
 
         def _onScaleChanged(self, *args):
-            self._stableScale = None
+            # keep the last confirmed scale: this event comes before the page has re-measured itself
+            # for the new scale, so the first sample read here is not trusted (see _scheduleScaleRecheck)
             self._scaleSample = None
+            self._scaleRechecks = 0
             self.publish()
             self._syncPosition()
             self.logWindowState('scale')
